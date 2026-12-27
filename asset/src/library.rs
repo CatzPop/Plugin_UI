@@ -11,7 +11,7 @@
 //! reference to it as unresolved until one of the copies gets a new id.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::model::validate::WidgetSource;
@@ -38,6 +38,19 @@ pub fn project_root(file: &Path) -> PathBuf {
         .or_else(|| ancestors().find(|d| engine_fs::virtual_fs::is_dir(&d.join(".pulsar"))))
         .unwrap_or(start)
         .to_path_buf()
+}
+
+/// [`project_root`] for a file an editor of the project at `open_project`
+/// shows: that project when the file is in it, with no disk access, as the
+/// editor is made on the UI thread. A file outside it is looked up on disk.
+pub fn editor_project_root(file: &Path, open_project: &Path) -> PathBuf {
+    let inside =
+        !open_project.as_os_str().is_empty() && path_key(file).starts_with(path_key(open_project));
+    if inside {
+        open_project.to_path_buf()
+    } else {
+        project_root(file)
+    }
 }
 
 /// One widget file in the project.
@@ -321,17 +334,32 @@ impl WidgetSource for Library {
     }
 }
 
+/// Whether two paths name one file, by their spelling: the editor asks while
+/// it draws, so no disk access. A file reached through a link is another path.
 fn same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+    a == b || path_key(a) == path_key(b)
+}
+
+/// `path` with `.` and `..` applied and, on Windows, its case folded and the
+/// verbatim prefix dropped.
+fn path_key(path: &Path) -> PathBuf {
+    let mut key = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !key.pop() {
+                    key.push(component);
+                }
+            }
+            other => key.push(other),
+        }
     }
-    match (
-        engine_fs::virtual_fs::canonicalize(a),
-        engine_fs::virtual_fs::canonicalize(b),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    if cfg!(windows) {
+        let folded = key.to_string_lossy().to_lowercase();
+        return PathBuf::from(folded.strip_prefix(r"\\?\").unwrap_or(&folded));
     }
+    key
 }
 
 fn indexed_widget_paths(index: &engine_fs::ProjectFileIndex, root: &Path) -> Option<Vec<PathBuf>> {
@@ -614,6 +642,30 @@ mod tests {
         let current = lib.with_current(&path, &edited);
         assert_eq!(current.entry(&a.id).unwrap().widget.root.children.len(), 1);
         assert_eq!(lib.entry(&a.id).unwrap().widget.root.children.len(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_is_matched_by_spelling_without_looking_at_the_disk() {
+        // Nothing here exists, so anything that asked the disk would differ.
+        let root = std::env::temp_dir().join("ui_editor_no_such_project");
+        let file = root.join("ui/Menu.widget");
+        assert!(same_file(&file, &root.join("ui/./old/../Menu.widget")));
+        assert!(!same_file(&file, &root.join("ui/Other.widget")));
+        if cfg!(windows) {
+            assert!(same_file(&file, &root.join("UI/menu.widget")));
+        }
+        assert_eq!(editor_project_root(&file, &root), root);
+    }
+
+    #[test]
+    fn a_file_outside_the_open_project_finds_its_own_root() {
+        let dir = project("outside");
+        std::fs::write(dir.join("Pulsar.toml"), "").unwrap();
+        let file = dir.join("ui/Main.widget");
+        let open = dir.join("another_project");
+        assert_eq!(editor_project_root(&file, &open), dir);
+        assert_eq!(editor_project_root(&file, Path::new("")), dir);
         std::fs::remove_dir_all(&dir).ok();
     }
 

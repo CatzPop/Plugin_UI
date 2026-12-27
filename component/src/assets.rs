@@ -65,7 +65,8 @@ impl LoadedWidget {
     }
 }
 
-fn project_root() -> PathBuf {
+/// The open project's folder, empty when there is none.
+pub fn project_root() -> PathBuf {
     engine_state::get_project_path().map_or_else(PathBuf::new, PathBuf::from)
 }
 
