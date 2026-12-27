@@ -415,12 +415,28 @@ impl Render for LibraryPanel {
                         .label(rust_i18n::t!("UiEditor.Library.GiveIds").to_string())
                         .small()
                         .on_click(move |_, _, cx| {
-                            for p in &paths {
-                                if let Err(error) = crate::library::stamp_file(p) {
-                                    tracing::warn!("couldn't give {} an id: {error}", p.display());
-                                }
-                            }
-                            lib.update(cx, |l, cx| l.refresh(cx));
+                            // Every file listed is read and rewritten: on the
+                            // writer thread, then the library is read again.
+                            let paths = paths.clone();
+                            ui_common::close_hooks::wait_for_writes_on_quit(cx);
+                            let stamped =
+                                editor_task_queue::writes::write("Give widgets ids", move || {
+                                    for p in &paths {
+                                        if let Err(error) = crate::library::stamp_file(p) {
+                                            tracing::warn!(
+                                                "couldn't give {} an id: {error}",
+                                                p.display()
+                                            );
+                                        }
+                                    }
+                                });
+                            let lib = lib.downgrade();
+                            cx.spawn(async move |cx| {
+                                // The files left without an id stay listed.
+                                let _ = stamped.await;
+                                let _ = lib.update(cx, |l, cx| l.refresh(cx));
+                            })
+                            .detach();
                         }),
                 )
         });
