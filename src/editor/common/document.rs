@@ -21,6 +21,7 @@ use plugin_editor_api::{DocumentId, SharedHistory, UndoEntry, UndoService};
 use ui::collab::{share_model, Change, ModelShare, SharedModel};
 use ui::confirm::{ConfirmHost, Confirmation};
 use ui::input::InputState;
+use ui_common::document_io;
 
 use crate::model::Asset;
 
@@ -140,11 +141,13 @@ impl Link {
 
 impl<A: Asset> SharedModel for Document<A> {
     fn shared_file(&self, _cx: &App) -> Option<PathBuf> {
-        self.path.clone().filter(|_| self.unreadable.is_none())
+        self.path
+            .clone()
+            .filter(|_| self.unreadable.is_none() && !self.unread)
     }
 
     fn shared_snapshot(&self, _cx: &App) -> Option<serde_json::Value> {
-        if self.unreadable.is_some() {
+        if self.unreadable.is_some() || self.unread {
             return None;
         }
         self.asset.shared_value()
@@ -156,7 +159,7 @@ impl<A: Asset> SharedModel for Document<A> {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.unreadable.is_some() {
+        if self.unreadable.is_some() || self.unread {
             return;
         }
         match self.asset.from_shared(model) {
@@ -188,6 +191,11 @@ pub struct Document<A: Asset> {
     /// is left alone until the user chooses to start over.
     unreadable: Option<String>,
     status: Option<Status>,
+    /// The running read of the file; dropping it skips it. While there is
+    /// one, nothing edits or saves the document.
+    loading: Option<Task<()>>,
+    /// The file has not been read yet, so the document does not hold it.
+    unread: bool,
     share: Option<Rc<ModelShare>>,
     /// Counts the times others' edits replaced the asset.
     remote_revision: u64,
@@ -211,7 +219,10 @@ impl<A: Asset> Document<A> {
     /// A document for the file at `path`. A file that can't be read doesn't
     /// stop the editor opening: it shows the problem and refuses to save
     /// over it until [`Self::start_fresh`].
-    pub fn open(path: Option<PathBuf>) -> Self {
+    ///
+    /// The file is read off the UI thread: until then the document is loading
+    /// ([`Self::is_loading`]).
+    pub fn open(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut doc = Self {
             path,
             asset: A::new_default(),
@@ -220,44 +231,61 @@ impl<A: Asset> Document<A> {
             load_notes: Vec::new(),
             unreadable: None,
             status: None,
+            loading: None,
+            unread: false,
             share: None,
             remote_revision: 0,
             remote_dirty: false,
         };
-        doc.load_from_disk();
+        if doc.path.is_some() {
+            doc.unread = true;
+            doc.load(false, cx);
+        }
         doc
     }
 
-    fn load_from_disk(&mut self) {
-        let Some(path) = &self.path else { return };
-        match engine_fs::virtual_fs::read_to_string(path) {
-            Ok(text) => match A::parse(&text) {
-                Ok((mut asset, notes)) => {
-                    // A file that had no id has been given one; it has to be
-                    // on disk before anything can refer to it.
-                    if asset.stamp() {
-                        if let Err(error) =
-                            engine_fs::virtual_fs::write_file(path, asset.to_text().as_bytes())
-                        {
-                            tracing::error!(
-                                "couldn't write the new id into {}: {error}",
-                                path.display()
-                            );
-                        }
-                    }
-                    self.asset = asset;
-                    self.load_notes = notes;
-                    self.unreadable = None;
-                }
-                Err(error) => {
-                    self.unreadable = Some(error);
-                }
-            },
-            // A file that doesn't exist yet is a new asset.
-            Err(_) if !engine_fs::virtual_fs::exists(path).unwrap_or(true) => {}
-            Err(error) => self.unreadable = Some(error.to_string()),
+    /// Read the file, off the UI thread, and take what it holds; `reverting`
+    /// also drops the history. A later read replaces one still running.
+    fn load(&mut self, reverting: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            self.loaded(FileRead::Missing, reverting, cx);
+            return;
+        };
+        self.loading = Some(document_io::read(
+            cx,
+            &path,
+            read_file::<A>,
+            move |doc, read, cx| doc.loaded(read, reverting, cx),
+        ));
+        cx.notify();
+    }
+
+    fn loaded(&mut self, read: FileRead<A>, reverting: bool, cx: &mut Context<Self>) {
+        self.loading = None;
+        self.unread = false;
+        match read {
+            FileRead::Asset(asset, notes) => {
+                self.asset = asset;
+                self.load_notes = notes;
+                self.unreadable = None;
+            }
+            FileRead::Missing => {}
+            FileRead::Unreadable(error) => self.unreadable = Some(error),
         }
+        if reverting {
+            lock(&self.history).clear();
+            self.remote_dirty = false;
+            self.status = Some(Status::Reverted);
+        }
+        // Text boxes show what was read, as they do others' edits.
+        self.remote_revision += 1;
         self.revision += 1;
+        cx.notify();
+    }
+
+    /// Whether the file is being read.
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
     }
 
     // ── Reading ────────────────────────────────────────────────────────────
@@ -319,7 +347,7 @@ impl<A: Asset> Document<A> {
     }
 
     pub fn can_save(&self) -> bool {
-        self.path.is_some() && self.unreadable.is_none()
+        self.path.is_some() && self.unreadable.is_none() && self.loading.is_none()
     }
 
     /// Share this file's history with every other view of it.
@@ -340,6 +368,9 @@ impl<A: Asset> Document<A> {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut A),
     ) {
+        if self.loading.is_some() {
+            return;
+        }
         let before = self.asset.clone();
         change(&mut self.asset);
         if self.asset == before {
@@ -372,6 +403,9 @@ impl<A: Asset> Document<A> {
 
     /// Change the asset without recording history.
     pub fn live(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut A)) {
+        if self.loading.is_some() {
+            return;
+        }
         change(&mut self.asset);
         self.revision += 1;
         cx.notify();
@@ -379,6 +413,9 @@ impl<A: Asset> Document<A> {
 
     /// Record the change since `before` as one undo step.
     pub fn commit_gesture(&mut self, before: A, label: &'static str, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            return;
+        }
         if self.asset == before {
             return;
         }
@@ -395,12 +432,18 @@ impl<A: Asset> Document<A> {
 
     /// Put the asset back as it was at the start of the gesture.
     pub fn cancel_gesture(&mut self, before: A, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            return;
+        }
         self.asset = before;
         self.revision += 1;
         cx.notify();
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            return;
+        }
         let history = self.history.clone();
         let asset = &mut self.asset;
         let done = lock(&history)
@@ -417,6 +460,9 @@ impl<A: Asset> Document<A> {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            return;
+        }
         let history = self.history.clone();
         let asset = &mut self.asset;
         let done = lock(&history)
@@ -435,6 +481,9 @@ impl<A: Asset> Document<A> {
     /// Replace the unreadable file's contents with a fresh asset (the user
     /// chose to give up on what was there).
     pub fn start_fresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading.is_some() {
+            return;
+        }
         self.unreadable = None;
         self.remote_dirty = false;
         self.asset = A::new_default();
@@ -453,24 +502,40 @@ impl<A: Asset> Document<A> {
 
     // ── Files ──────────────────────────────────────────────────────────────
 
+    /// Write the file, off the UI thread. The document stays unsaved until
+    /// the file has it, and when the write fails.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.path.clone() else {
+        let Some(path) = self.path.clone().filter(|_| self.can_save()) else {
             return;
         };
-        if self.unreadable.is_some() {
-            return;
-        }
-        match engine_fs::virtual_fs::write_file(&path, self.asset.to_text().as_bytes()) {
+        let written = self.asset.clone();
+        let text = written.to_text();
+        document_io::write(
+            cx,
+            path,
+            move |path| {
+                engine_fs::virtual_fs::write_file(path, text.as_bytes())
+                    .map_err(|error| error.to_string())
+            },
+            move |doc, result, cx| doc.saved(&written, result, cx),
+        );
+    }
+
+    /// The write of `written` ended.
+    fn saved(&mut self, written: &A, result: Result<(), String>, cx: &mut Context<Self>) {
+        match result {
             Ok(()) => {
-                lock(&self.history).mark_saved();
-                self.remote_dirty = false;
-                self.status = Some(Status::Saved);
-                SaveBus::announce(cx);
+                if self.asset == *written {
+                    lock(&self.history).mark_saved();
+                    self.remote_dirty = false;
+                    self.status = Some(Status::Saved);
+                } else {
+                    // Changed since: the file has an older state than the one
+                    // shown.
+                    self.remote_dirty = true;
+                }
             }
-            Err(error) => {
-                tracing::error!("couldn't save {}: {error}", path.display());
-                self.status = Some(Status::SaveFailed(error.to_string()));
-            }
+            Err(error) => self.status = Some(Status::SaveFailed(error)),
         }
         cx.notify();
     }
@@ -492,11 +557,42 @@ impl<A: Asset> Document<A> {
 
     /// Throw away unsaved changes and read the file again.
     pub fn revert(&mut self, cx: &mut Context<Self>) {
-        self.load_from_disk();
-        lock(&self.history).clear();
-        self.remote_dirty = false;
-        self.status = Some(Status::Reverted);
-        cx.notify();
+        self.load(true, cx);
+    }
+}
+
+/// What reading a document's file gave.
+enum FileRead<A> {
+    Asset(A, Vec<String>),
+    /// A file that doesn't exist yet is a new asset.
+    Missing,
+    Unreadable(String),
+}
+
+/// Read and parse the file at `path`. Blocks: not for the UI thread.
+fn read_file<A: Asset>(path: &Path) -> FileRead<A> {
+    match engine_fs::virtual_fs::read_to_string(path) {
+        Ok(text) => match A::parse(&text) {
+            Ok((asset, notes)) => {
+                let mut asset = asset;
+                // A file that had no id has been given one; it has to be on
+                // disk before anything can refer to it.
+                if asset.stamp() {
+                    if let Err(error) =
+                        engine_fs::virtual_fs::write_file(path, asset.to_text().as_bytes())
+                    {
+                        tracing::error!(
+                            "couldn't write the new id into {}: {error}",
+                            path.display()
+                        );
+                    }
+                }
+                FileRead::Asset(asset, notes)
+            }
+            Err(error) => FileRead::Unreadable(error),
+        },
+        Err(_) if !engine_fs::virtual_fs::exists(path).unwrap_or(true) => FileRead::Missing,
+        Err(error) => FileRead::Unreadable(error.to_string()),
     }
 }
 
@@ -550,21 +646,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_missing_file_is_new_a_broken_one_is_protected_and_an_idless_one_is_stamped() {
+    /// A document whose file has been read.
+    fn open<A: crate::model::Asset>(
+        cx: &mut gpui::TestAppContext,
+        path: std::path::PathBuf,
+    ) -> gpui::Entity<Document<A>> {
+        use gpui::AppContext as _;
+        let doc = cx.new(|cx| Document::open(Some(path), cx));
+        cx.run_until_parked();
+        doc
+    }
+
+    #[gpui::test]
+    fn a_missing_file_is_new_a_broken_one_is_protected_and_an_idless_one_is_stamped(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let dir = std::env::temp_dir().join(format!("ui_editor_doc_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let missing = Document::<WidgetAsset>::open(Some(dir.join("nope.widget")));
-        assert!(missing.unreadable().is_none());
-        assert!(missing.can_save());
+        let missing = open::<WidgetAsset>(cx, dir.join("nope.widget"));
+        assert!(missing.read_with(cx, |d, _| d.unreadable().is_none()));
+        assert!(missing.read_with(cx, |d, _| d.can_save()));
 
         let broken = dir.join("broken.widget");
         std::fs::write(&broken, "{ definitely not json").unwrap();
-        let doc = Document::<WidgetAsset>::open(Some(broken.clone()));
-        assert!(doc.unreadable().is_some());
+        let doc = open::<WidgetAsset>(cx, broken.clone());
+        assert!(doc.read_with(cx, |d, _| d.unreadable().is_some()));
         assert!(
-            !doc.can_save(),
+            !doc.read_with(cx, |d, _| d.can_save()),
             "must not overwrite a file it couldn't read"
         );
         assert_eq!(
@@ -575,18 +684,24 @@ mod tests {
         // A file created from the template has no id; opening it writes one.
         let fresh = dir.join("fresh.widget");
         std::fs::write(&fresh, "").unwrap();
-        let doc = Document::<WidgetAsset>::open(Some(fresh.clone()));
+        let doc = open::<WidgetAsset>(cx, fresh.clone());
         let on_disk = WidgetAsset::peek_id(&std::fs::read_to_string(&fresh).unwrap());
         assert_eq!(
             on_disk.as_ref(),
-            Some(&doc.asset().id),
+            Some(&doc.read_with(cx, |d, _| d.asset().id.clone())),
             "the id is written when the file is opened"
         );
-        assert!(!doc.is_dirty(), "stamping an id is not an unsaved change");
+        assert!(
+            !doc.read_with(cx, |d, _| d.is_dirty()),
+            "stamping an id is not an unsaved change"
+        );
 
         // Opening it again keeps the id.
-        let again = Document::<WidgetAsset>::open(Some(fresh));
-        assert_eq!(again.asset().id, doc.asset().id);
+        let again = open::<WidgetAsset>(cx, fresh);
+        assert_eq!(
+            again.read_with(cx, |d, _| d.asset().id.clone()),
+            doc.read_with(cx, |d, _| d.asset().id.clone())
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
