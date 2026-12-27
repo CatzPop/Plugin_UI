@@ -71,6 +71,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         possess: None,
         end: None,
     });
+    p.add(engine_backend::scene::game_hooks::GameSessionPrepare {
+        origin: p.origin(),
+        name: "ui.button_events",
+        prepare: widget_component::events::scan_ahead,
+    });
 
     // ── Assets ──────────────────────────────────────────────────────────────
 

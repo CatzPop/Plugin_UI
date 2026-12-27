@@ -10,7 +10,8 @@
 //! as every component event is. A session declares the events of every
 //! widget of the project before scripts link ([`declare_project_events`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use pulsar_events::gamma::EventDescriptor;
 use pulsar_events::{EventCategory, EventHub};
@@ -123,12 +124,28 @@ pub fn descriptor(widget: &WidgetId, key: &[NodeId], phase: ButtonPhase) -> Even
     .expect("widget is a valid namespace")
 }
 
+/// A scan made before a session starts, off the thread that starts it.
+static AHEAD: Mutex<Option<(PathBuf, Library)>> = Mutex::new(None);
+
+/// Scan `root` now for the next [`declare_project_events`] of it.
+pub fn scan_ahead(root: &Path) {
+    let library = Library::scan(root);
+    *AHEAD.lock().unwrap_or_else(PoisonError::into_inner) = Some((root.to_path_buf(), library));
+}
+
+fn take_ahead(root: &Path) -> Option<Library> {
+    let mut ahead = AHEAD.lock().unwrap_or_else(PoisonError::into_inner);
+    ahead
+        .take_if(|(kept_root, _)| kept_root.as_path() == root)
+        .map(|(_, library)| library)
+}
+
 /// Declare the button events of every widget of the project at `root` on
 /// `hub` (idempotent), before any script links: a class can handle a button
 /// of a widget that has not been shown yet. Returns how many buttons.
 pub fn declare_project_events(hub: &EventHub, root: &Path) -> usize {
     profiling::profile_scope!("Widget::declare_project_events");
-    let library = Library::scan(root);
+    let library = take_ahead(root).unwrap_or_else(|| Library::scan(root));
     let mut count = 0;
     for entry in library.entries() {
         let widget = &entry.widget;
