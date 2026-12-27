@@ -419,8 +419,11 @@ impl Render for LibraryPanel {
                             // writer thread, then the library is read again.
                             let paths = paths.clone();
                             ui_common::close_hooks::wait_for_writes_on_quit(cx);
-                            let stamped =
-                                editor_task_queue::writes::write("Give widgets ids", move || {
+                            let files = paths.clone();
+                            let stamped = editor_task_queue::writes::write_to(
+                                files,
+                                "Give widgets ids",
+                                move || {
                                     for p in &paths {
                                         if let Err(error) = crate::library::stamp_file(p) {
                                             tracing::warn!(
@@ -429,7 +432,8 @@ impl Render for LibraryPanel {
                                             );
                                         }
                                     }
-                                });
+                                },
+                            );
                             let lib = lib.downgrade();
                             cx.spawn(async move |cx| {
                                 // The files left without an id stay listed.
