@@ -232,11 +232,9 @@ impl WidgetEditor {
         let library = self.ctx.lib.read(cx).library();
         let doc = self.ctx.doc.read(cx);
         let id = &doc.asset().id;
-        let path = doc.path()?.to_path_buf();
         let others: Vec<String> = library
-            .claimants(id)
-            .iter()
-            .filter(|e| e.path != path && !same_path(&e.path, &path))
+            .other_claimants(id, doc.path()?)
+            .into_iter()
             .map(|e| {
                 e.path
                     .file_name()
@@ -244,7 +242,7 @@ impl WidgetEditor {
                     .unwrap_or_default()
             })
             .collect();
-        if others.is_empty() || !library.is_ambiguous(id) {
+        if others.is_empty() {
             return None;
         }
         let ctx = self.ctx.clone();
@@ -265,16 +263,6 @@ impl WidgetEditor {
             )
             .into_any_element(),
         )
-    }
-}
-
-fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    match (
-        engine_fs::virtual_fs::canonicalize(a),
-        engine_fs::virtual_fs::canonicalize(b),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
     }
 }
 

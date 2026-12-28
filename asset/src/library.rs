@@ -189,6 +189,17 @@ impl Library {
         self.by_id.get(id).map_or(&[], Vec::as_slice)
     }
 
+    /// The files that claim `id` besides the one at `path`: the copies of a
+    /// copied file. An id with one claimant has none, however `path` is
+    /// spelled.
+    pub fn other_claimants(&self, id: &WidgetId, path: &Path) -> Vec<&Entry> {
+        if !self.is_ambiguous(id) {
+            return Vec::new();
+        }
+        let claimants = self.claimants(id).iter();
+        claimants.filter(|e| !same_file(&e.path, path)).collect()
+    }
+
     pub fn path_of(&self, id: &WidgetId) -> Option<&Path> {
         self.entry(id).map(|e| e.path.as_path())
     }
@@ -541,6 +552,12 @@ mod tests {
         assert!(lib.entry(&a.id).is_none(), "neither copy is picked");
         assert!(lib.is_ambiguous(&a.id));
         assert_eq!(lib.claimants(&a.id).len(), 2);
+        let respelled = dir.join("sub/../A.widget");
+        for open in [&original, &respelled] {
+            let others = lib.other_claimants(&a.id, open);
+            assert_eq!(others.len(), 1, "{}", open.display());
+            assert_eq!(others[0].path, copy);
+        }
 
         // A widget that refers to it reports that, not "missing".
         let mut user = WidgetAsset::new();
@@ -558,6 +575,7 @@ mod tests {
         std::fs::write(&copy, fixed.to_text()).unwrap();
         let lib = Library::scan(&dir);
         assert!(lib.conflicts().is_empty());
+        assert!(lib.other_claimants(&a.id, &original).is_empty());
         assert_eq!(lib.path_of(&a.id), Some(original.as_path()));
         std::fs::remove_dir_all(&dir).ok();
     }
