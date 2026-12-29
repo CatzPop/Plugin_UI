@@ -12,6 +12,7 @@
 //! | [`host`] | each renderer's part: lays the widgets out for its view and publishes the frame the UI passes draw |
 //! | [`interaction`] | hover, press and click, from the engine's input events |
 //! | [`events`] | each button's own events (`widget::<widget>.<button>.<phase>`) |
+//! | [`subtitle`] | the world's subtitle on screen |
 //!
 //! This crate registers nothing but its type's attachments; the plugin's root
 //! submits the class, the feature, the loader, the host part and the rest.
@@ -29,6 +30,8 @@ pub mod report;
 #[cfg(feature = "gpu")]
 pub mod runtime;
 pub mod scaling;
+#[cfg(feature = "gpu")]
+pub mod subtitle;
 
 pub use component::{
     WIDGET_CLASS_NAME, WidgetAction, WidgetAssetPath, WidgetComponent, WidgetParams,

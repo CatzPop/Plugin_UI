@@ -25,6 +25,7 @@ use pulsar_scenedb::{ChangeCursor, ChangeRead, ComponentChange, Entity, World};
 use pulsar_world_registry::pulsar_scene_model::attachments::owner_of;
 use pulsar_world_registry::pulsar_scene_model::drawn_view::DrawnView;
 use pulsar_world_registry::pulsar_scene_model::hierarchy_transform::world_matrix_of;
+use pulsar_world_registry::pulsar_scene_model::presentation::{self, Subtitle};
 use pulsar_world_registry::pulsar_scene_model::shown::is_shown;
 use pulsar_world_registry::pulsar_scene_model::{Parent, Transform, Visibility};
 use serde_json::Value as Json;
@@ -130,6 +131,8 @@ pub struct Placing {
     pub world_width: f32,
     pub face_camera: bool,
     pub constant_screen_size: bool,
+    /// On screen while the HUD is hidden.
+    pub stays: bool,
 }
 
 impl Placing {
@@ -147,6 +150,7 @@ impl Placing {
             world_width: c.world_width,
             face_camera: c.face_camera,
             constant_screen_size: c.constant_screen_size,
+            stays: c.stays_in_cutscenes,
         }
     }
 
@@ -234,8 +238,20 @@ pub struct View {
     followed: HashMap<Entity, Vec2>,
     /// The scene revision and atlas epoch the layer was built at.
     built: Option<(u64, u64)>,
+    /// The subtitle as painted for this view.
+    subtitle: Option<PaintedSubtitle>,
     last_used: u64,
 }
+
+struct PaintedSubtitle {
+    /// The subtitle revision, atlas epoch and screen scale it was painted at.
+    of: (u64, u64, u32),
+    revision: u64,
+    primitives: Arc<[helio_ui_api::UiPrimitive]>,
+}
+
+/// The layer key of the subtitle: no widget's (they count up from 1).
+const SUBTITLE_KEY: u64 = u64::MAX;
 
 /// What a frame publishes, cached while nothing changes.
 #[derive(Default)]
@@ -270,6 +286,10 @@ pub struct WidgetScene {
     cursors: Option<Cursors>,
     /// How screen widgets are scaled (`set_scaling`).
     scaling: ScreenScaling,
+    /// The screen widgets that don't stay are not shown.
+    hud_hidden: bool,
+    /// The subtitle and its revision.
+    subtitle: (u64, Option<Subtitle>),
     pub instances: HashMap<Entity, Instance>,
     /// Moves whenever any view's layers can differ.
     pub revision: u64,
@@ -530,6 +550,25 @@ impl WidgetScene {
         }
     }
 
+    /// Hide the screen widgets but those that stay, and show `subtitle`,
+    /// which changes with `revision`. The components are not touched; the same
+    /// values again cost nothing.
+    pub fn set_presentation(
+        &mut self,
+        hud_hidden: bool,
+        revision: u64,
+        subtitle: impl FnOnce() -> Option<Subtitle>,
+    ) {
+        if self.hud_hidden != hud_hidden {
+            self.hud_hidden = hud_hidden;
+            self.revision += 1;
+        }
+        if self.subtitle.0 != revision {
+            self.subtitle = (revision, subtitle());
+            self.revision += 1;
+        }
+    }
+
     /// An image the widgets show changed size: they paint again.
     pub fn repaint_images(&mut self) {
         for entity in self.instances.keys().copied().collect::<Vec<_>>() {
@@ -648,6 +687,9 @@ impl WidgetScene {
             if instance.placing.world_space != world || !instance.is_shown() {
                 continue;
             }
+            if self.hud_hidden && !world && !instance.placing.stays {
+                continue;
+            }
             let at = view.followed.get(entity).copied();
             if instance.placing.follow && at.is_none() {
                 continue;
@@ -671,7 +713,7 @@ impl WidgetScene {
                 .is_some_and(|i| i.placing.world_space == world && i.widget.is_some())
         });
         shown.sort_unstable_by_key(|(z, key, _)| (*z, *key));
-        let batches: Vec<UiBatch> = shown
+        let mut batches: Vec<UiBatch> = shown
             .iter()
             .filter_map(|(_, key, entity)| {
                 let item = view.items.get(entity)?;
@@ -683,6 +725,10 @@ impl WidgetScene {
                 })
             })
             .collect();
+        // Over every widget.
+        if let Some(output) = size {
+            batches.extend(self.subtitle_batch(view, output, epoch));
+        }
         let same = batches.len() == view.layer.batches.len()
             && batches
                 .iter()
@@ -694,6 +740,36 @@ impl WidgetScene {
         }
         // Painting may itself have evicted; the next call then repaints.
         view.built = Some((self.revision, epoch));
+    }
+
+    /// The subtitle in the screen view `view`, painted again only when it, the
+    /// scale or the glyph atlas changed.
+    fn subtitle_batch(&mut self, view: &mut View, output: [u32; 2], epoch: u64) -> Option<UiBatch> {
+        let Some(subtitle) = &self.subtitle.1 else {
+            view.subtitle = None;
+            return None;
+        };
+        let of = (self.subtitle.0, epoch, self.scaling.scale.to_bits());
+        if view.subtitle.as_ref().is_none_or(|p| p.of != of) {
+            let primitives = crate::subtitle::primitives(
+                subtitle,
+                output,
+                self.scaling.scale,
+                crate::text_system(),
+            );
+            self.next += 1;
+            view.subtitle = Some(PaintedSubtitle {
+                of,
+                revision: self.next,
+                primitives: primitives.into(),
+            });
+        }
+        view.subtitle.as_ref().map(|painted| UiBatch {
+            key: SUBTITLE_KEY,
+            revision: painted.revision,
+            primitives: painted.primitives.clone(),
+            placement: 0,
+        })
     }
 
     /// The placement rows, relative to `origin`.
@@ -715,7 +791,7 @@ impl WidgetScene {
         drawn: Option<&DrawnView>,
         images: ImageSlots<'_>,
     ) -> Option<Arc<UiFrame>> {
-        if self.instances.is_empty() {
+        if self.instances.is_empty() && self.subtitle.1.is_none() {
             self.published.clear();
             self.screen_views.clear();
             self.world_view = View::default();
@@ -1093,7 +1169,11 @@ pub fn ensure_runtime(world: &mut World) -> Option<WidgetRuntime> {
     if let Some(runtime) = runtime_of(world) {
         return Some(runtime);
     }
-    world.query::<&WidgetComponent>().next()?;
+    let subtitled =
+        presentation::get(world).is_some_and(|presentation| presentation.subtitle().is_some());
+    if !subtitled {
+        world.query::<&WidgetComponent>().next()?;
+    }
     let runtime = WidgetRuntime::default();
     let entity = world.spawn();
     world.insert(entity, runtime.clone());

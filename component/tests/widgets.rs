@@ -850,3 +850,76 @@ fn a_ring_is_drawn_and_filled_by_a_parameter() {
         (before.layouts, before.paints + 1)
     );
 }
+
+#[test]
+fn a_hidden_hud_leaves_the_components_alone_and_the_widgets_that_stay() {
+    let mut world = World::new();
+    let path = write("hud_hidden.widget", &hud());
+    let hud_widget = spawn(&mut world, &path, [0.0; 3]);
+    let prompt = spawn(&mut world, &path, [0.0; 3]);
+    world
+        .get_mut::<WidgetComponent>(prompt)
+        .expect("the prompt")
+        .stays_in_cutscenes = true;
+    let runtime = ensure_runtime(&mut world).expect("widgets");
+    assert_eq!(
+        frame(&runtime, &world)
+            .expect("a frame")
+            .screen
+            .batches
+            .len(),
+        2
+    );
+
+    runtime.lock().set_presentation(true, 0, || None);
+    let hidden = frame(&runtime, &world).expect("a frame");
+    assert_eq!(hidden.screen.batches.len(), 1);
+    assert!(
+        world
+            .get::<WidgetComponent>(hud_widget)
+            .expect("there")
+            .enabled
+    );
+
+    runtime.lock().set_presentation(false, 0, || None);
+    assert_eq!(
+        frame(&runtime, &world)
+            .expect("a frame")
+            .screen
+            .batches
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_subtitle_draws_over_the_bottom_of_the_safe_area_without_any_widget() {
+    use pulsar_world_registry::pulsar_scene_model::presentation;
+
+    let mut world = World::new();
+    let staged = presentation::of(&mut world);
+    let line = staged.show_subtitle(presentation::Subtitle::new("Hello there").said_by("Ada"));
+    let runtime = ensure_runtime(&mut world).expect("a subtitle needs the runtime");
+    let show = |world: &World| {
+        runtime
+            .lock()
+            .set_presentation(staged.hud_hidden(), staged.subtitle_revision(), || {
+                staged.subtitle()
+            });
+        frame(&runtime, world)
+    };
+    let first = show(&world).expect("a frame");
+    let [batch] = &first.screen.batches[..] else {
+        panic!("one batch");
+    };
+    let panel = batch.primitives[0];
+    let bottom = panel.rect[1] + panel.rect[3];
+    assert!((bottom - 720.0 * 0.95).abs() <= 1.0, "bottom {bottom}");
+    assert!((panel.rect[0] + panel.rect[2] * 0.5 - 640.0).abs() <= 1.0);
+    assert!(batch.primitives.len() > 1, "the letters");
+    let again = show(&world).expect("a frame");
+    assert!(Arc::ptr_eq(&first, &again), "unchanged costs nothing");
+
+    drop(line);
+    assert!(show(&world).is_none());
+}
