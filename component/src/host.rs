@@ -14,6 +14,7 @@ use pulsar_findings::{Category, Finding, Severity};
 use pulsar_scenedb::gpu::GpuMirrorHandle;
 use pulsar_settings::project::Watch;
 use pulsar_world_registry::pulsar_scene_model::drawn_view::DrawnView;
+use pulsar_world_registry::pulsar_scene_model::presentation;
 use widget_asset::model::Vec2;
 
 use crate::WidgetComponent;
@@ -128,7 +129,12 @@ impl RenderHostPart for UiHostPart {
         let found = {
             let store = scene.read();
             let found = runtime_of(&store.world);
-            if found.is_none() && store.world.query::<&WidgetComponent>().next().is_none() {
+            let subtitled = presentation::get(&store.world)
+                .is_some_and(|presentation| presentation.subtitle().is_some());
+            if found.is_none()
+                && !subtitled
+                && store.world.query::<&WidgetComponent>().next().is_none()
+            {
                 return;
             }
             found
@@ -158,6 +164,15 @@ impl RenderHostPart for UiHostPart {
             ));
         }
         widgets.sync(world);
+        match presentation::get(world) {
+            Some(staged) => {
+                widgets.set_presentation(staged.hud_hidden(), staged.subtitle_revision(), || {
+                    staged.subtitle()
+                })
+            }
+            // Its world was replaced: nothing is staged.
+            None => widgets.set_presentation(false, 0, || None),
+        }
         // A live picture that changed size is fitted again.
         let live_revision = helio_component::live_textures::revision();
         if std::mem::replace(&mut self.live_revision, live_revision) != live_revision {
@@ -182,8 +197,12 @@ impl RenderHostPart for UiHostPart {
             (!f.screen.batches.is_empty(), !f.world.batches.is_empty())
         });
         self.check_pipeline(renderer, screen, in_world);
-        if let Some(frame) = frame {
-            renderer.set_scene_payload::<helio_ui_api::UiFrame>(&UI_FRAME, Arc::clone(&frame));
+        match frame {
+            Some(frame) => {
+                renderer.set_scene_payload::<helio_ui_api::UiFrame>(&UI_FRAME, Arc::clone(&frame));
+            }
+            // The renderer keeps a payload until told otherwise.
+            None => renderer.clear_scene_payload::<helio_ui_api::UiFrame>(&UI_FRAME),
         }
     }
 

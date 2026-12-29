@@ -189,6 +189,10 @@ pub struct WidgetComponent {
     /// Off: on screen. On: in the world, at the object.
     #[property(category = "Widget")]
     pub world_space: bool,
+    /// Screen: stay while a cutscene hides the HUD (a skip prompt, a pause
+    /// menu).
+    #[property(category = "Widget")]
+    pub stays_in_cutscenes: bool,
     /// Screen: the point of the viewport (0 to 1) the widget is placed
     /// against, and the same point of the widget.
     #[property(category = "Screen")]
@@ -281,6 +285,7 @@ impl Default for WidgetComponent {
             widget_asset: Default::default(),
             z_order: 0,
             world_space: false,
+            stays_in_cutscenes: false,
             screen_anchor: [0.0, 0.0],
             screen_position: [0.0, 0.0],
             screen_size: [0.0, 0.0],
